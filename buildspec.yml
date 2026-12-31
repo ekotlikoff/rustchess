@@ -6,14 +6,18 @@ env:
 phases:
   install:
     commands:
-      - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-      - source $HOME/.cargo/env
+      - RUSTUP_INIT="$(mktemp)"
+      - curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs -o "$RUSTUP_INIT"
+      - sh "$RUSTUP_INIT" -y && rm -f "$RUSTUP_INIT"
+      - source "$HOME/.cargo/env"
       - cargo version
       - rustup -V
-      - env
+  pre_build:
+    commands:
+      - source "$HOME/.cargo/env" && cargo test
   build:
     commands:
-      - cargo build --release
+      - source "$HOME/.cargo/env" && cargo build --release
 
 artifacts:
   files:
@@ -23,3 +27,4 @@ artifacts:
 cache:
   paths:
     - $HOME/.cargo/registry/
+
