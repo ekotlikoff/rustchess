@@ -4,16 +4,15 @@ use tonic::{transport::Server, Request, Response, Status};
 
 use async_stream::try_stream;
 use chess_engine::rust_chess_server::{RustChess, RustChessServer};
-use chess_engine::{game_message, game_start, promote_piece, PromotePiece, ChessMove, GameMessage, Position};
+use chess_engine::{
+    game_message, game_start, promote_piece, ChessMove, GameMessage, Position, PromotePiece,
+};
 
-use chess::{Color, File, Rank, Square};
+use shakmaty::uci::UciMove;
+use shakmaty::{Color, File, Rank, Role, Square};
 
-extern crate syslog;
-#[macro_use]
-extern crate log;
-
-use syslog::{Facility, Formatter3164, BasicLogger};
-use log::{LevelFilter};
+use log::{info, warn, LevelFilter};
+use syslog::{BasicLogger, Facility, Formatter3164};
 
 mod engine;
 
@@ -27,7 +26,7 @@ pub struct ChessEngine {}
 #[tonic::async_trait]
 impl RustChess for ChessEngine {
     type GameStream =
-        Pin<Box<dyn Stream<Item = Result<GameMessage, Status>> + Send + Sync + 'static>>;
+        Pin<Box<dyn Stream<Item = Result<GameMessage, Status>> + Send + 'static>>;
 
     async fn game(
         &self,
@@ -38,34 +37,42 @@ impl RustChess for ChessEngine {
 
         let output = try_stream! {
             while let Some(game_msg) = stream.message().await? {
-                match game_msg.request.expect("GameMessage should have a request") {
+                let req = game_msg.request.ok_or_else(|| Status::invalid_argument("missing request"))?;
+                match req {
                     game_message::Request::GameStart(msg) => {
                         if msg.player_color == game_start::Color::Black as i32 {
                             chess_eng.my_color = Color::Black;
                         } else {
                             chess_eng.my_color = Color::White;
-                            // make move
-                            let chess_move = chess_eng.choose_move()
-                                .expect("Could not find valid move");
-                            chess_eng.take_move(chess_move);
-                            // send move to stream
-                            yield create_game_msg(chess_move)
+                            if let Some(chess_move) = chess_eng.choose_move() {
+                                let uci = chess_eng.move_to_uci(&chess_move);
+                                chess_eng
+                                    .take_move(&chess_move)
+                                    .map_err(Status::internal)?;
+                                yield create_game_msg(uci).map_err(Status::internal)?;
+                            } else {
+                                return;
+                            }
                         }
                     }
                     game_message::Request::ChessMove(msg) => {
-                        let opponent_move = chess_engine_move_to_chess_move(msg);
-                        chess_eng.take_move(opponent_move);
-                        let chess_move_o = chess_eng.choose_move();
-                        match chess_move_o {
+                        let (src, dst, promo) = parse_chess_move(msg)
+                            .map_err(Status::invalid_argument)?;
+                        chess_eng
+                            .parse_and_take_move(src, dst, promo)
+                            .map_err(Status::invalid_argument)?;
+                        match chess_eng.choose_move() {
                             Some(chess_move) => {
-                                chess_eng.take_move(chess_move);
-                                // send move to stream
-                                yield create_game_msg(chess_move);
-                            },
+                                let uci = chess_eng.move_to_uci(&chess_move);
+                                chess_eng
+                                    .take_move(&chess_move)
+                                    .map_err(Status::internal)?;
+                                yield create_game_msg(uci).map_err(Status::internal)?;
+                            }
                             None => return,
                         }
                     }
-                    _ => println!("other"),
+                    _ => warn!("ignoring unsupported game message"),
                 }
             }
         };
@@ -73,51 +80,65 @@ impl RustChess for ChessEngine {
     }
 }
 
-fn create_game_msg(chess_move: chess::ChessMove) -> GameMessage {
-    return GameMessage {
-        request: Some(game_message::Request::ChessMove(ChessMove {
-            original_position: Some(Position {
-                file: chess_move.get_source().get_file().to_index() as u32,
-                rank: chess_move.get_source().get_rank().to_index() as u32,
-            }),
-            new_position: Some(Position {
-                file: chess_move.get_dest().get_file().to_index() as u32,
-                rank: chess_move.get_dest().get_rank().to_index() as u32,
-            }),
-            promote_piece: None,
-        })),
+fn create_game_msg(uci: UciMove) -> Result<GameMessage, &'static str> {
+    match uci {
+        UciMove::Normal {
+            from,
+            to,
+            promotion,
+        } => Ok(GameMessage {
+            request: Some(game_message::Request::ChessMove(ChessMove {
+                original_position: Some(Position {
+                    file: usize::from(from.file()) as u32,
+                    rank: usize::from(from.rank()) as u32,
+                }),
+                new_position: Some(Position {
+                    file: usize::from(to.file()) as u32,
+                    rank: usize::from(to.rank()) as u32,
+                }),
+                promote_piece: promotion.map(role_to_promote_piece),
+            })),
+        }),
+        _ => Err("unsupported move type"),
+    }
+}
+
+fn position_to_square(pos: Position) -> Result<Square, &'static str> {
+    let file = File::try_from(pos.file).map_err(|_| "file out of bounds")?;
+    let rank = Rank::try_from(pos.rank).map_err(|_| "rank out of bounds")?;
+    Ok(Square::from_coords(file, rank))
+}
+
+fn parse_chess_move(chess_move: ChessMove) -> Result<(Square, Square, Option<Role>), &'static str> {
+    let original_position = chess_move
+        .original_position
+        .ok_or("missing original_position")?;
+    let new_position = chess_move.new_position.ok_or("missing new_position")?;
+    let src = position_to_square(original_position)?;
+    let dst = position_to_square(new_position)?;
+    Ok((src, dst, promote_piece_to_role(chess_move.promote_piece)))
+}
+
+fn promote_piece_to_role(p: Option<PromotePiece>) -> Option<Role> {
+    let piece = p?.piece;
+    match piece {
+        x if x == promote_piece::Piece::Queen as i32 => Some(Role::Queen),
+        x if x == promote_piece::Piece::Rook as i32 => Some(Role::Rook),
+        x if x == promote_piece::Piece::Bishop as i32 => Some(Role::Bishop),
+        x if x == promote_piece::Piece::Knight as i32 => Some(Role::Knight),
+        _ => None,
+    }
+}
+
+fn role_to_promote_piece(role: Role) -> PromotePiece {
+    let piece = match role {
+        Role::Queen => promote_piece::Piece::Queen as i32,
+        Role::Rook => promote_piece::Piece::Rook as i32,
+        Role::Bishop => promote_piece::Piece::Bishop as i32,
+        Role::Knight => promote_piece::Piece::Knight as i32,
+        _ => promote_piece::Piece::None as i32,
     };
-}
-
-fn chess_engine_move_to_chess_move(chess_move: ChessMove) -> chess::ChessMove {
-    let original_position =chess_move.original_position.expect("Expected positon");
-    let source_rank = original_position.rank as usize;
-    let source_file = original_position.file as usize;
-    let new_position = chess_move.new_position.expect("Expected positon");
-    let dest_rank = new_position.rank as usize;
-    let dest_file = new_position.file as usize;
-    return chess::ChessMove::new(
-        Square::make_square(Rank::from_index(source_rank), File::from_index(source_file)),
-        Square::make_square(Rank::from_index(dest_rank), File::from_index(dest_file)),
-        promote_piece_to_piece(chess_move.promote_piece),
-    );
-}
-
-fn promote_piece_to_piece(p: Option<PromotePiece>) -> Option<chess::Piece> {
-    if p == None {
-        return None
-    }
-    match p.expect("").piece {
-        _x if _x == promote_piece::Piece::Queen as i32 =>
-            return Some(chess::Piece::Queen{}),
-        _x if _x == promote_piece::Piece::Rook as i32 =>
-            return Some(chess::Piece::Rook{}),
-        _x if _x == promote_piece::Piece::Bishop as i32 =>
-            return Some(chess::Piece::Bishop{}),
-        _x if _x == promote_piece::Piece::Knight as i32 =>
-            return Some(chess::Piece::Knight{}),
-        _ => return None,
-    }
+    PromotePiece { piece }
 }
 
 #[tokio::main]
@@ -126,14 +147,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         facility: Facility::LOG_USER,
         hostname: None,
         process: "chessengine".into(),
-        pid: 0,
+        pid: std::process::id(),
     };
 
-    let logger = syslog::unix(formatter).expect("could not connect to syslog");
-    log::set_boxed_logger(Box::new(BasicLogger::new(logger)))
-            .map(|()| log::set_max_level(LevelFilter::Info)).expect("could not set up logger");
+    if let Ok(logger) = syslog::unix(formatter) {
+        let _ = log::set_boxed_logger(Box::new(BasicLogger::new(logger)))
+            .map(|()| log::set_max_level(LevelFilter::Info));
+    }
 
-    info!("starting chessengine server on :50051");
+    info!("starting chessengine server on [::1]:50051");
 
     let addr = "[::1]:50051".parse()?;
     let engine = ChessEngine::default();
@@ -145,3 +167,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_missing_or_oob_positions() {
+        let missing = ChessMove {
+            original_position: None,
+            new_position: Some(Position { file: 0, rank: 1 }),
+            promote_piece: None,
+        };
+        assert!(parse_chess_move(missing).is_err());
+
+        let oob = ChessMove {
+            original_position: Some(Position { file: 8, rank: 0 }),
+            new_position: Some(Position { file: 0, rank: 1 }),
+            promote_piece: None,
+        };
+        assert!(parse_chess_move(oob).is_err());
+    }
+
+    #[test]
+    fn parses_valid_move() {
+        let valid = ChessMove {
+            original_position: Some(Position { file: 4, rank: 1 }),
+            new_position: Some(Position { file: 4, rank: 3 }),
+            promote_piece: None,
+        };
+        let (src, dst, promo) = parse_chess_move(valid).expect("valid move");
+        assert_eq!(src, Square::E2);
+        assert_eq!(dst, Square::E4);
+        assert_eq!(promo, None);
+    }
+}
+
+
